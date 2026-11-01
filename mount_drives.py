@@ -18,8 +18,8 @@ Public API
 DriveSpec   -- typed dict describing one drive mapping
 MountResult -- result of one mount attempt
 ensure_drives(specs, *, logger=None, remount_delay=3.0) -> list[MountResult]
-    For each spec whose drive letter is not currently accessible, attempt to
-    (re)mount it via ``net use``.  Returns one MountResult per spec.
+    For each spec whose drive is inaccessible or mapped to the wrong target,
+    attempt to remount it via ``net use``. Returns one MountResult per spec.
 
 Typical usage (from a preflight check)::
 
@@ -45,6 +45,7 @@ config file -- all credentials are supplied by the caller.
 
 from __future__ import annotations
 
+import base64
 import logging
 import subprocess
 import time
@@ -66,9 +67,9 @@ class DriveSpec(TypedDict):
 
 
 class MountResult(TypedDict):
-    """Result of one ensure_drives() attempt for a single drive."""
+    """Result of one ensure_drives() attempt, including wrong-target repairs."""
     letter:       str    # drive letter that was checked / mounted
-    was_missing:  bool   # True  = drive was not accessible before we tried
+    was_missing:  bool
     attempted:    bool   # True  = we ran net use (only when was_missing=True)
     ok:           bool   # True  = drive is accessible after our attempt
     message:      str    # human-readable summary
@@ -96,6 +97,85 @@ def _drive_accessible(letter: str) -> bool:
             return pool.submit(_check).result(timeout=5)
     except _FT:
         return False
+
+
+def _mapped_unc(letter: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["net", "use", f"{letter.upper()}:"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception:
+        return None
+    output = f"{result.stdout or ''}\n{result.stderr or ''}"
+    for line in output.splitlines():
+        start = line.find(r"\\")
+        if start >= 0:
+            return line[start:].strip().rstrip("\\")
+    return None
+
+
+def _same_drive_mapping(current_unc: str, expected_unc: str) -> bool:
+    return (
+        current_unc.strip("\\").casefold()
+        == expected_unc.strip("\\").casefold()
+    )
+
+
+def _drive_target_matches(mapped_unc: str | None, expected_unc: str) -> bool:
+    if mapped_unc is None:
+        return not expected_unc.lower().startswith(r"\\sshfs")
+    return _same_drive_mapping(mapped_unc, expected_unc)
+
+
+def _is_sshfs_error_85(spec: DriveSpec, message: str) -> bool:
+    return (
+        spec["unc"].lower().startswith(r"\\sshfs")
+        and "system error 85" in message.lower()
+    )
+
+
+def _stop_sshfs_elevated() -> tuple[bool, str]:
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "Get-Process -Name sshfs -ErrorAction SilentlyContinue | "
+        "Stop-Process -Force -ErrorAction Stop; "
+        "for ($i = 0; $i -lt 15 -and "
+        "(Get-Process -Name sshfs -ErrorAction SilentlyContinue); "
+        "$i++) { Start-Sleep -Seconds 1 }; "
+        "if (Get-Process -Name sshfs -ErrorAction SilentlyContinue) { exit 1 }"
+    )
+    encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    command = (
+        "$ErrorActionPreference = 'Stop'; "
+        "try { "
+        "$process = Start-Process -FilePath 'powershell.exe' -Verb RunAs "
+        "-Wait -PassThru -WindowStyle Hidden "
+        f"-ArgumentList '-NoProfile -EncodedCommand {encoded_script}'; "
+        "exit $process.ExitCode "
+        "} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", command],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "Elevated SSHFS cleanup timed out."
+    except FileNotFoundError:
+        return False, "PowerShell could not be found."
+    except Exception as exc:
+        return False, f"Elevated SSHFS cleanup failed: {exc}"
+    if result.returncode == 0:
+        return True, ""
+    detail = (result.stderr or result.stdout or "").strip()
+    return False, (
+        detail[:200] or f"PowerShell exited with code {result.returncode}."
+    )
 
 
 def _net_use_delete(letter: str) -> None:
@@ -135,11 +215,8 @@ def _net_use_mount(spec: DriveSpec) -> tuple[bool, str]:
             return True, f"Mounted {letter}: -> {unc}"
         stderr = (result.stderr or result.stdout or "").strip()
         msg = f"net use exited {result.returncode}: {stderr[:200]}"
-        if "85" in stderr and unc.lower().startswith(r"\\sshfs"):
-            # The sshfs process behind the letter is hung; it belongs to the WinFsp service,
-            # so only an admin can stop it -- this app can't clear the letter itself.
-            msg += (f"\n\n{letter}: is held by a hung SSHFS session. Fix: run "
-                    r"C:\Scripts\Fix-WhatboxDrive.ps1 (one UAC prompt), then try again.")
+        if "85" in stderr:
+            msg += f"\n\n{letter}: remained in use after the disconnect attempt."
         return False, msg
     except subprocess.TimeoutExpired:
         return False, f"net use timed out mounting {letter}: -> {unc}"
@@ -147,6 +224,51 @@ def _net_use_mount(spec: DriveSpec) -> tuple[bool, str]:
         return False, "net use not found -- is this Windows?"
     except Exception as exc:
         return False, f"Unexpected error: {exc}"
+
+
+def _recover_sshfs_conflict(
+    spec: DriveSpec,
+    message: str,
+    logger: logging.Logger,
+) -> tuple[bool, str]:
+    letter = spec["letter"].upper()
+    hint = r"Run C:\Scripts\Fix-WhatboxDrive.ps1 manually if needed."
+
+    for _ in range(2):
+        mapped_unc = _mapped_unc(letter)
+        if not mapped_unc or mapped_unc.lower().startswith(r"\\sshfs"):
+            break
+        _net_use_delete(letter)
+        remaining_unc = _mapped_unc(letter)
+        if remaining_unc:
+            return False, (
+                f"{message}\n\n{letter}: remains mapped to {remaining_unc}; "
+                "automatic replacement was stopped to avoid disconnecting it again."
+            )
+        ok, retry_message = _net_use_mount(spec)
+        if ok or not _is_sshfs_error_85(spec, retry_message):
+            return ok, retry_message
+        message = retry_message
+
+    logger.warning(
+        "mount_drives: %s: SSHFS error 85; requesting elevation to stop "
+        "stale SSHFS processes.",
+        letter,
+    )
+    cleaned, cleanup_message = _stop_sshfs_elevated()
+    if not cleaned:
+        detail = cleanup_message or "The UAC request was canceled."
+        return False, (
+            f"{message}\n\nAutomatic SSHFS recovery failed: {detail}\n{hint}"
+        )
+
+    _net_use_delete(letter)
+    ok, retry_message = _net_use_mount(spec)
+    if not ok:
+        retry_message += (
+            f"\n\nAutomatic SSHFS cleanup completed, but the retry failed. {hint}"
+        )
+    return ok, retry_message
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +281,7 @@ def ensure_drives(
     logger: logging.Logger | None = None,
     remount_delay: float = 3.0,
 ) -> list[MountResult]:
-    """Ensure every drive in *specs* is accessible, mounting missing ones.
+    """Ensure each drive matches its expected target and is accessible.
 
     Parameters
     ----------
@@ -182,8 +304,11 @@ def ensure_drives(
 
     for spec in specs:
         letter = spec["letter"].upper()
+        mapped_unc = _mapped_unc(letter)
+        accessible = _drive_accessible(letter)
+        mapping_matches = _drive_target_matches(mapped_unc, spec["unc"])
 
-        if _drive_accessible(letter):
+        if accessible and mapping_matches:
             log.debug("mount_drives: %s: is accessible, skipping.", letter)
             results.append(MountResult(
                 letter=letter,
@@ -194,12 +319,45 @@ def ensure_drives(
             ))
             continue
 
-        # Drive is missing -- attempt to (re)mount
-        log.warning("mount_drives: %s: not accessible, attempting mount -> %s",
-                    letter, spec["unc"])
+        if accessible and mapped_unc:
+            log.warning(
+                "mount_drives: %s: maps to %s instead of %s; replacing it.",
+                letter,
+                mapped_unc,
+                spec["unc"],
+            )
+        elif accessible:
+            log.warning(
+                "mount_drives: %s: target is unknown; mounting expected target -> %s",
+                letter,
+                spec["unc"],
+            )
+        else:
+            log.warning(
+                "mount_drives: %s: not accessible, attempting mount -> %s",
+                letter,
+                spec["unc"],
+            )
 
-        _net_use_delete(letter)          # clear any stale ghost mapping first
+        _net_use_delete(letter)
         ok, msg = _net_use_mount(spec)
+        if not ok and _is_sshfs_error_85(spec, msg):
+            ok, msg = _recover_sshfs_conflict(spec, msg, log)
+
+        if ok:
+            mounted_unc = _mapped_unc(letter)
+            if not _drive_target_matches(mounted_unc, spec["unc"]):
+                if mounted_unc:
+                    msg = (
+                        f"net use reported success but {letter}: still maps to "
+                        f"{mounted_unc}, not {spec['unc']}."
+                    )
+                else:
+                    msg = (
+                        f"net use reported success but {letter}: "
+                        "target could not be verified."
+                    )
+                ok = False
 
         if ok and remount_delay > 0:
             log.debug("mount_drives: %s: net use succeeded, waiting %.1fs for share to settle.",
