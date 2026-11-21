@@ -21,7 +21,7 @@ def _ensure_drives():
         return
     from mount_drives import ensure_drives
     log = logging.getLogger(__name__)
-    results = ensure_drives(config.MAPPED_DRIVES, logger=log)
+    results = ensure_drives(config.MAPPED_DRIVES, logger=log, attempts=3, retry_delay=3.0)
     for r in results:
         if not r["ok"]:
             log.warning("Drive %s: not accessible — %s", r["letter"], r["message"])
@@ -468,6 +468,8 @@ def cli_benchmark(args):
     parser.add_argument("--yes", "-y", action="store_true",
                         help="Skip the interactive confirmation about other scans")
     opts = parser.parse_args(args)
+
+    _ensure_drives()
 
     try:
         worker_counts = [int(w.strip()) for w in opts.workers.split(",")]

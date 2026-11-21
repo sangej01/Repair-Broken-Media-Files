@@ -1325,6 +1325,11 @@ class MainWindow(QMainWindow):
     @Slot()
     def _start_scan(self):
         """Start library scan."""
+        # The NAS may have been unreachable when the app started; retry now.
+        if config.MAPPED_DRIVES:
+            from mount_drives import ensure_drives
+            ensure_drives(config.MAPPED_DRIVES, attempts=2, retry_delay=3.0)
+
         # Switch to live mode if not already, then fall through to start the scan
         if self._view_mode == "database":
             self._view_mode_combo.setCurrentText("Live Scan (Start Fresh)")

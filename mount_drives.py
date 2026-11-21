@@ -280,6 +280,8 @@ def ensure_drives(
     *,
     logger: logging.Logger | None = None,
     remount_delay: float = 3.0,
+    attempts: int = 1,
+    retry_delay: float = 5.0,
 ) -> list[MountResult]:
     """Ensure each drive matches its expected target and is accessible.
 
@@ -293,6 +295,11 @@ def ensure_drives(
         Seconds to wait after a successful ``net use`` before re-testing
         accessibility.  SMB/SSHFS shares occasionally need a moment to
         settle before the root dir is listable.
+    attempts:
+        Total mount attempts.  1 (default) keeps the historical single pass.
+        Raise it when the server may still be booting (e.g. after a NAS reboot).
+    retry_delay:
+        Seconds between attempts when ``attempts > 1``.
 
     Returns
     -------
@@ -300,6 +307,27 @@ def ensure_drives(
         One entry per spec, in the same order.
     """
     log = logger or _log
+    attempts = max(1, int(attempts))
+    results = _ensure_drives_once(specs, log, remount_delay)
+    for attempt in range(2, attempts + 1):
+        if all(r["ok"] for r in results):
+            break
+        letters = ", ".join(r["letter"] for r in results if not r["ok"])
+        log.warning(
+            "mount_drives: retrying %s in %.0fs (attempt %d/%d)",
+            letters, retry_delay, attempt, attempts,
+        )
+        if retry_delay > 0:
+            time.sleep(retry_delay)
+        results = _ensure_drives_once(specs, log, remount_delay)
+    return results
+
+
+def _ensure_drives_once(
+    specs: list[DriveSpec],
+    log: logging.Logger,
+    remount_delay: float,
+) -> list[MountResult]:
     results: list[MountResult] = []
 
     for spec in specs:
