@@ -38,7 +38,8 @@ If there is no active handoff file, proceed normally with the user's request.
   Copy-Item "..\common\mount_drives.py" ".\mount_drives.py" -Force
   ```
   It is imported by `main.py` via `from mount_drives import ensure_drives`
-  and called at startup (GUI and CLI scan paths) to self-heal the `Z:` drive.
+  and called at startup (GUI and CLI scan paths, 3 attempts), in benchmark
+  mode, and again before a GUI scan, to self-heal the `Z:` drive.
 
 ## Project quick facts
 
